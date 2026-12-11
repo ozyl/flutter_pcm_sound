@@ -1,5 +1,6 @@
 #import "FlutterPcmSoundPlugin.h"
 #import <AudioToolbox/AudioToolbox.h>
+#import <pthread.h>
 
 #if TARGET_OS_IOS
 #import <AVFoundation/AVFoundation.h>
@@ -15,21 +16,91 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     verbose = 3,
 };
 
-@interface FlutterPcmSoundPlugin ()
-@property(nonatomic) NSObject<FlutterPluginRegistrar> *registrar;
+// Each AudioUnit gets its own sample buffer and an opaque, process-unique ID.
+// A late RemoteIO invocation can look up the ID without touching freed memory.
+@interface FlutterPCMRenderState : NSObject
+@property(nonatomic, weak) FlutterPcmSoundPlugin *owner;
+@property(nonatomic) NSMutableData *samples;
+@property(nonatomic) int channels;
+@property(nonatomic) int feedThreshold;
+@property(nonatomic) NSUInteger totalFeeds;
+@property(nonatomic) NSUInteger lastLowBufferFeed;
+@property(nonatomic) NSUInteger lastZeroFeed;
+@end
+
+@implementation FlutterPCMRenderState
+@end
+
+static pthread_rwlock_t statesLock = PTHREAD_RWLOCK_INITIALIZER;
+static CFMutableDictionaryRef activeStates;
+static uintptr_t lastRenderID;
+
+static void *RegisterRenderState(FlutterPCMRenderState *state) {
+    pthread_rwlock_wrlock(&statesLock);
+    if (!activeStates) {
+        activeStates = CFDictionaryCreateMutable(NULL, 0, NULL, &kCFTypeDictionaryValueCallBacks);
+    }
+    void *renderID = NULL;
+    if (lastRenderID < UINTPTR_MAX) {
+        renderID = (void *)++lastRenderID;
+        CFDictionarySetValue(activeStates, renderID, (__bridge const void *)state);
+    }
+    pthread_rwlock_unlock(&statesLock);
+    return renderID;
+}
+
+static FlutterPCMRenderState *StateForRender(void *renderID) {
+    // Never wait for setup/teardown of another unit on the audio thread.
+    if (pthread_rwlock_tryrdlock(&statesLock) != 0) return nil;
+    FlutterPCMRenderState *state = (__bridge FlutterPCMRenderState *)CFDictionaryGetValue(activeStates, renderID);
+    pthread_rwlock_unlock(&statesLock);
+    return state;
+}
+
+static void RetireRenderState(void *renderID) {
+    pthread_rwlock_wrlock(&statesLock);
+    CFDictionaryRemoveValue(activeStates, renderID);
+    pthread_rwlock_unlock(&statesLock);
+}
+
+static void LogAudioUnitError(NSString *operation, OSStatus status) {
+    if (status != noErr) NSLog(@"flutter_pcm_sound: %@ failed (%d)", operation, (int)status);
+}
+
+#if TARGET_OS_IOS
+// destroyContext can release the method handler while the engine still holds
+// its published plugins. Tie playback to the handler as well as engine detach.
+@interface FlutterPCMChannelBinding : NSObject
+@property(nonatomic) FlutterPcmSoundPlugin *plugin;
+@end
+#endif
+
+@interface FlutterPcmSoundPlugin () {
+    void *_renderID;
+}
+#if TARGET_OS_IOS
+@property(nonatomic, weak) FlutterPCMChannelBinding *binding;
+- (void)shutDown;
+#endif
 @property(nonatomic) FlutterMethodChannel *mMethodChannel;
 @property(nonatomic) LogLevel mLogLevel;
 @property(nonatomic) AudioComponentInstance mAudioUnit;
-@property(nonatomic) NSMutableData *mSamples;
-@property(nonatomic) int mNumChannels; 
-@property(nonatomic) int mFeedThreshold; 
-@property(nonatomic) NSUInteger mTotalFeeds;
-@property(nonatomic) NSUInteger mLastLowBufferFeed;
-@property(nonatomic) NSUInteger mLastZeroFeed;
-@property(nonatomic) bool mDidSetup;
+@property(nonatomic) FlutterPCMRenderState *playback;
+
+@property(nonatomic) int mFeedThreshold;
+@property(nonatomic) BOOL initialized;
+@property(atomic) BOOL shuttingDown;
 @property(nonatomic) BOOL mIsAppActive;
 @property(nonatomic) BOOL mAllowBackgroundAudio;
 @end
+
+#if TARGET_OS_IOS
+@implementation FlutterPCMChannelBinding
+- (void)dealloc {
+    [_plugin shutDown];
+}
+@end
+#endif
 
 @implementation FlutterPcmSoundPlugin
 
@@ -41,25 +112,49 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     FlutterPcmSoundPlugin *instance = [[FlutterPcmSoundPlugin alloc] init];
     instance.mMethodChannel = methodChannel;
     instance.mLogLevel = verbose;
-    instance.mSamples = [NSMutableData new];
     instance.mFeedThreshold = 8000;
-    instance.mTotalFeeds = 0;
-    instance.mLastLowBufferFeed = 0;
-    instance.mLastZeroFeed = 0;
-    instance.mDidSetup = false;
     instance.mIsAppActive = true;
     instance.mAllowBackgroundAudio = false;
 
 #if TARGET_OS_IOS
+    [registrar publish:instance];
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:instance selector:@selector(onWillTerminate:) name:UIApplicationWillTerminateNotification object:nil];
     [nc addObserver:instance selector:@selector(onWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:instance selector:@selector(onDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
-#endif
-
+    FlutterPCMChannelBinding *binding = [FlutterPCMChannelBinding new];
+    binding.plugin = instance;
+    instance.binding = binding;
+    [methodChannel setMethodCallHandler:^(FlutterMethodCall *call, FlutterResult result) {
+        [binding.plugin handleMethodCall:call result:result];
+    }];
+#else
     [registrar addMethodCallDelegate:instance channel:methodChannel];
+#endif
 }
 
 #if TARGET_OS_IOS
+- (void)onWillTerminate:(NSNotification *)note {
+    [self shutDown];
+}
+
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+    [self shutDown];
+}
+
+- (void)shutDown {
+    self.shuttingDown = YES;
+    if (!NSThread.isMainThread) {
+        // The engine may release the channel handler on a worker. Serialize
+        // AudioUnit control with platform messages without blocking that worker.
+        dispatch_async(dispatch_get_main_queue(), ^{ [self shutDown]; });
+        return;
+    }
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self cleanup];
+    self.mMethodChannel = nil;
+}
+
 - (void)onWillResignActive:(NSNotification *)note {
   self.mIsAppActive = NO;
 }
@@ -92,7 +187,15 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             self.mAllowBackgroundAudio = [args[@"ios_allow_background_audio"] boolValue];
 #endif
 
-            self.mNumChannels = [numChannels intValue];
+            if (self.shuttingDown) {
+                result([FlutterError errorWithCode:@"Setup" message:@"PCM plugin is shutting down" details:nil]);
+                return;
+            }
+            int channels = numChannels.intValue;
+            if (channels <= 0) {
+                result([FlutterError errorWithCode:@"AudioUnitError" message:@"channel count must be positive" details:numChannels]);
+                return;
+            }
 
 #if TARGET_OS_IOS
             // iOS audio category
@@ -131,8 +234,10 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
 #endif
 
             // cleanup
-            if (_mAudioUnit != nil) {
-                [self cleanup];
+            OSStatus cleanupStatus = [self cleanup];
+            if (cleanupStatus != noErr) {
+                result([FlutterError errorWithCode:@"AudioUnitError" message:@"Could not dispose previous AudioUnit" details:@(cleanupStatus)]);
+                return;
             }
 
             // create
@@ -156,14 +261,14 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             }
 
             // set stream format
-            AudioStreamBasicDescription audioFormat;
+            AudioStreamBasicDescription audioFormat = {0};
             audioFormat.mSampleRate = [sampleRate intValue];
             audioFormat.mFormatID = kAudioFormatLinearPCM;
             audioFormat.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
             audioFormat.mFramesPerPacket = 1;
-            audioFormat.mChannelsPerFrame = self.mNumChannels;
+            audioFormat.mChannelsPerFrame = channels;
             audioFormat.mBitsPerChannel = 16;
-            audioFormat.mBytesPerFrame = self.mNumChannels * (audioFormat.mBitsPerChannel / 8);
+            audioFormat.mBytesPerFrame = channels * (audioFormat.mBitsPerChannel / 8);
             audioFormat.mBytesPerPacket = audioFormat.mBytesPerFrame * audioFormat.mFramesPerPacket;
 
             status = AudioUnitSetProperty(_mAudioUnit,
@@ -173,15 +278,27 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                                     &audioFormat,
                                     sizeof(audioFormat));
             if (status != noErr) {
+                [self cleanup];
                 NSString* message = [NSString stringWithFormat:@"AudioUnitSetProperty StreamFormat failed. OSStatus: %@", @(status)];
                 result([FlutterError errorWithCode:@"AudioUnitError" message:message details:nil]);
                 return;
             }
 
             // set callback
+            FlutterPCMRenderState *state = [FlutterPCMRenderState new];
+            state.owner = self;
+            state.samples = [NSMutableData data];
+            state.channels = channels;
+            state.feedThreshold = self.mFeedThreshold;
+            _renderID = RegisterRenderState(state);
+            if (!_renderID) {
+                [self cleanup];
+                result([FlutterError errorWithCode:@"AudioUnitError" message:@"No render IDs available" details:nil]);
+                return;
+            }
             AURenderCallbackStruct callback;
             callback.inputProc = RenderCallback;
-            callback.inputProcRefCon = (__bridge void *)(self);
+            callback.inputProcRefCon = _renderID;
 
             status = AudioUnitSetProperty(_mAudioUnit,
                                 kAudioUnitProperty_SetRenderCallback,
@@ -190,6 +307,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
                                 &callback,
                                 sizeof(callback));
             if (status != noErr) {
+                [self cleanup];
                 NSString* message = [NSString stringWithFormat:@"AudioUnitSetProperty SetRenderCallback failed. OSStatus: %@", @(status)];
                 result([FlutterError errorWithCode:@"AudioUnitError" message:message details:nil]);
                 return;
@@ -198,19 +316,22 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             // initialize
             status = AudioUnitInitialize(_mAudioUnit);
             if (status != noErr) {
+                [self cleanup];
                 NSString* message = [NSString stringWithFormat:@"AudioUnitInitialize failed. OSStatus: %@", @(status)];
                 result([FlutterError errorWithCode:@"AudioUnitError" message:message details:nil]);
                 return;
             }
 
-            self.mDidSetup = true;
+            self.initialized = YES;
+            self.playback = state;
             
             result(@YES);
         }
         else if ([@"feed" isEqualToString:call.method])
         {
             // setup check
-            if (self.mDidSetup == false) {
+            FlutterPCMRenderState *state = self.playback;
+            if (!state || self.shuttingDown) {
                 result([FlutterError errorWithCode:@"Setup" message:@"must call setup first" details:nil]);
                 return;
             }
@@ -221,7 +342,7 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             // and tell Dart the frames were consumed, prompting it to continue feeding.
             // This hides the temporary failure and keeps the API simple.
             if (!self.mIsAppActive && !self.mAllowBackgroundAudio) {
-                @synchronized (self.mSamples) {[self.mSamples setLength:0];}
+                @synchronized (state) {[state.samples setLength:0];}
                 [self.mMethodChannel invokeMethod:@"OnFeedSamples" arguments:@{@"remaining_frames": @(0)}];
                 result(@YES);
                 return;
@@ -230,9 +351,9 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             NSDictionary *args = (NSDictionary*)call.arguments;
             FlutterStandardTypedData *buffer = args[@"buffer"];
 
-            @synchronized (self.mSamples) {
-                [self.mSamples appendData:buffer.data];
-                self.mTotalFeeds += 1;
+            @synchronized (state) {
+                [state.samples appendData:buffer.data];
+                state.totalFeeds += 1;
             }
 
             // start
@@ -250,15 +371,21 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
             NSDictionary *args = (NSDictionary*)call.arguments;
             NSNumber *feedThreshold = args[@"feed_threshold"];
 
-            @synchronized (self.mSamples) {
-                self.mFeedThreshold = [feedThreshold intValue];
+            self.mFeedThreshold = feedThreshold.intValue;
+            FlutterPCMRenderState *state = self.playback;
+            @synchronized (state) {
+                state.feedThreshold = self.mFeedThreshold;
             }
 
             result(@YES);
         }
         else if([@"release" isEqualToString:call.method])
         {
-            [self cleanup];
+            OSStatus status = [self cleanup];
+            if (status != noErr) {
+                result([FlutterError errorWithCode:@"AudioUnitError" message:@"Could not dispose AudioUnit" details:@(status)]);
+                return;
+            }
             result(@YES);
         }
         else
@@ -274,28 +401,35 @@ typedef NS_ENUM(NSUInteger, LogLevel) {
     }
 }
 
-- (void)cleanup
+- (OSStatus)cleanup
 {
-    if (_mAudioUnit != nil) {
-        // Unregister before Stop/Dispose. AURemoteIO::IOThread can still enter
-        // RenderCallback after Dispose; inRefCon is then garbage → EXC_BAD_ACCESS
-        // objc_retain (https://github.com/chipweinberger/flutter_pcm_sound/issues/46).
-        AURenderCallbackStruct callback = {0};
-        AudioUnitSetProperty(_mAudioUnit,
-                            kAudioUnitProperty_SetRenderCallback,
-                            kAudioUnitScope_Global,
-                            kOutputBus,
-                            &callback,
-                            sizeof(callback));
-        AudioOutputUnitStop(_mAudioUnit);
-        AudioUnitUninitialize(_mAudioUnit);
-        AudioComponentInstanceDispose(_mAudioUnit);
-        _mAudioUnit = nil;
-        self.mDidSetup = false;
+    _playback = nil; // Invalidate render events already queued on the main thread.
+    if (_renderID) {
+        RetireRenderState(_renderID);
+        _renderID = NULL;
     }
-    @synchronized (self.mSamples) {
-        [self.mSamples setLength:0];
+    if (!_mAudioUnit) return noErr;
+
+    if (_initialized) {
+        LogAudioUnitError(@"stop", AudioOutputUnitStop(_mAudioUnit));
+        OSStatus status = AudioUnitUninitialize(_mAudioUnit);
+        LogAudioUnitError(@"uninitialize", status);
+        if (status == noErr) _initialized = NO;
     }
+    AURenderCallbackStruct empty = {0};
+    LogAudioUnitError(@"clear render callback", AudioUnitSetProperty(_mAudioUnit,
+        kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Global, kOutputBus, &empty, sizeof(empty)));
+    OSStatus status = AudioComponentInstanceDispose(_mAudioUnit);
+    LogAudioUnitError(@"dispose", status);
+    if (status == noErr) {
+        _mAudioUnit = NULL;
+        _initialized = NO;
+    }
+    return status;
+}
+
+- (void)dealloc {
+    [self cleanup];
 }
 
 - (void)stopAudioUnit
@@ -332,58 +466,49 @@ static OSStatus RenderCallback(void *inRefCon,
                                UInt32 inNumberFrames,
                                AudioBufferList *ioData)
 {
-    FlutterPcmSoundPlugin *instance = (__bridge FlutterPcmSoundPlugin *)(inRefCon);
+    AudioBuffer *buffer = &ioData->mBuffers[0];
+    memset(buffer->mData, 0, buffer->mDataByteSize);
+    // This strong reference keeps only this unit's samples alive for this render.
+    FlutterPCMRenderState *state = StateForRender(inRefCon);
+    if (!state) {
+        *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
 
-    NSUInteger totalFeeds = 0;
     NSUInteger remainingFrames;
-    NSUInteger feedThreshold = 0;
-
-    @synchronized (instance.mSamples) {
-
-        // clear
-        memset(ioData->mBuffers[0].mData, 0, ioData->mBuffers[0].mDataByteSize);
-
-        NSUInteger bytesToCopy = MIN(ioData->mBuffers[0].mDataByteSize, [instance.mSamples length]);
-        
-        // provide samples
-        memcpy(ioData->mBuffers[0].mData, [instance.mSamples bytes], bytesToCopy);
-
-        // pop front bytes
-        NSRange range = NSMakeRange(0, bytesToCopy);
-        [instance.mSamples replaceBytesInRange:range withBytes:NULL length:0];
-
-        // grab shared data
-        remainingFrames = [instance.mSamples length] / (instance.mNumChannels * sizeof(short));
-        totalFeeds = instance.mTotalFeeds;
-        feedThreshold = (NSUInteger)instance.mFeedThreshold;
+    BOOL notify;
+    @synchronized (state) {
+        NSUInteger length = MIN(buffer->mDataByteSize, state.samples.length);
+        if (length) {
+            memcpy(buffer->mData, state.samples.bytes, length);
+            [state.samples replaceBytesInRange:NSMakeRange(0, length) withBytes:NULL length:0];
+        }
+        remainingFrames = state.samples.length / (state.channels * sizeof(int16_t));
+        BOOL low = remainingFrames <= (NSUInteger)state.feedThreshold && state.lastLowBufferFeed != state.totalFeeds;
+        BOOL empty = remainingFrames == 0 && state.lastZeroFeed != state.totalFeeds;
+        if (low) state.lastLowBufferFeed = state.totalFeeds;
+        if (empty) state.lastZeroFeed = state.totalFeeds;
+        notify = low || empty;
     }
 
-    // check for events
-    BOOL isLowBufferEvent = (remainingFrames <= feedThreshold) && (instance.mLastLowBufferFeed != totalFeeds);
-    BOOL isZeroCrossingEvent = (remainingFrames == 0) && (instance.mLastZeroFeed != totalFeeds);
-
-    // stop running, if needed
-    if (remainingFrames == 0) {
+    if (remainingFrames == 0 || notify) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized (instance.mSamples) { // re-check
-                if ([instance.mSamples length] != 0) {return;}
+            FlutterPcmSoundPlugin *owner = state.owner;
+            if (!owner || owner.shuttingDown || owner.playback != state) return;
+#if TARGET_OS_IOS
+            if (!owner.binding) return;
+#endif
+            if (remainingFrames == 0) {
+                BOOL empty;
+                @synchronized (state) { empty = state.samples.length == 0; }
+                if (empty) [owner stopAudioUnit];
             }
-            [instance stopAudioUnit];
+            if (notify) {
+                [owner.mMethodChannel invokeMethod:@"OnFeedSamples" arguments:@{@"remaining_frames": @(remainingFrames)}];
+            }
         });
     }
-
-    // send events
-    if (isLowBufferEvent || isZeroCrossingEvent) {
-        if(isLowBufferEvent) {instance.mLastLowBufferFeed = totalFeeds;}
-        if(isZeroCrossingEvent) {instance.mLastZeroFeed = totalFeeds;}
-        NSDictionary *response = @{@"remaining_frames": @(remainingFrames)};
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [instance.mMethodChannel invokeMethod:@"OnFeedSamples" arguments:response];
-        });
-    }
-
     return noErr;
 }
-
 
 @end
